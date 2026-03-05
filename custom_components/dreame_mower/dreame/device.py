@@ -358,6 +358,12 @@ class DreameMowerDevice:
             if not isinstance(prop, dict):
                 continue
             did = int(prop["did"])
+            # Skip unknown properties that are not in the DreameMowerProperty enum
+            try:
+                DreameMowerProperty(did)
+            except ValueError:
+                _LOGGER.debug("Skipping unknown property ID: %s", did)
+                continue
             if prop["code"] == 0 and "value" in prop:
                 value = prop["value"]
                 if did in self._dirty_data:
