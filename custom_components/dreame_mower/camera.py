@@ -448,6 +448,8 @@ class DreameMowerCameraEntity(DreameMowerEntity, Camera):
         self._webrtc_provider = None
         self._supports_native_async_webrtc = False
         super().__init__(coordinator, description)
+        # Initialize Camera base class attributes for HA 2026.x compatibility
+        self._webrtc_provider = None
         self._generate_entity_id(ENTITY_ID_FORMAT)
         self.content_type = PNG_CONTENT_TYPE
         self.stream = None
