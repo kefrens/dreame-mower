@@ -1,5 +1,6 @@
 from __future__ import annotations
 import logging
+import struct
 import time
 import json
 import re
@@ -137,6 +138,7 @@ from .exceptions import (
 )
 from .protocol import DreameMowerProtocol
 from .map import DreameMapMowerMapManager, DreameMowerMapDecoder
+from .mova_map import MovaMapManager
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -211,13 +213,25 @@ class DreameMowerDevice:
         self.status = DreameMowerDeviceStatus(self)
         self.capability = DreameMowerDeviceCapability(self)
 
-        # Remove write only and response only properties from default list
+        # FORK: Extended default properties for mower
+        # MAP_LIST/RECOVERY_MAP_LIST: critical for map rendering (has_saved_map stays False without these)
+        # TASK_STATUS: needed for mower state tracking
+        # CLEANED_AREA/CLEANING_TIME/CLEANING_PROGRESS: sensor data
+        # BLADES_LEFT/BLADES_TIME_LEFT: consumable tracking
         self._default_properties = [
             DreameMowerProperty.STATE,
             DreameMowerProperty.ERROR,
             DreameMowerProperty.BATTERY_LEVEL,
             DreameMowerProperty.CHARGING_STATUS,
             DreameMowerProperty.STATUS,
+            DreameMowerProperty.TASK_STATUS,
+            DreameMowerProperty.CLEANED_AREA,
+            DreameMowerProperty.CLEANING_TIME,
+            DreameMowerProperty.CLEANING_PROGRESS,
+            DreameMowerProperty.BLADES_LEFT,
+            DreameMowerProperty.BLADES_TIME_LEFT,
+            DreameMowerProperty.MAP_LIST,
+            DreameMowerProperty.RECOVERY_MAP_LIST,
         ]
         self._discarded_properties = [
             DreameMowerProperty.ERROR,
@@ -291,20 +305,45 @@ class DreameMowerDevice:
             account_type,
             device_id,
         )
-        if self._protocol.cloud:
-            self._map_manager = DreameMapMowerMapManager(self._protocol)
 
-            self.listen(self._map_list_changed, DreameMowerProperty.MAP_LIST)
-            self.listen(self._recovery_map_list_changed, DreameMowerProperty.RECOVERY_MAP_LIST)
-            self.listen(self._battery_level_changed, DreameMowerProperty.BATTERY_LEVEL)
-            self.listen(self._map_property_changed, DreameMowerProperty.CUSTOMIZED_CLEANING)
-            self.listen(self._map_property_changed, DreameMowerProperty.STATE)
-            self.listen(
-                self._map_backup_status_changed,
-                DreameMowerProperty.MAP_BACKUP_STATUS,
-            )
-            self._map_manager.listen(self._map_changed, self._property_changed)
-            self._map_manager.listen_error(self._update_failed)
+        # Mova-specific: use MovaMapManager instead of DreameMapMowerMapManager
+        self._is_mova = account_type == "mova"
+        self._mova_map_manager: MovaMapManager | None = None
+        self._last_mova_map_update: float = 0
+        self._mova_map_refresh_interval: float = 300  # 5 minutes
+
+        # Mova property mapping overrides: Mova sends STATUS at 4.4 and TASK_STATUS at 4.1
+        # (default mapping has STATUS=4.1, TASK_STATUS=4.7 which is wrong for Mova)
+        if self._is_mova:
+            self.property_mapping = dict(self.property_mapping)  # copy class-level dict
+            self.property_mapping[DreameMowerProperty.STATUS] = {"siid": 4, "piid": 4}
+            self.property_mapping[DreameMowerProperty.TASK_STATUS] = {"siid": 4, "piid": 1}
+
+        if self._protocol.cloud:
+            if self._is_mova:
+                # Mova uses vector polygon maps from iotuserdata/getDeviceData
+                # Skip DreameMapMowerMapManager (designed for raster pixel maps)
+                self._mova_map_manager = MovaMapManager()
+                _LOGGER.info("Mova device detected — using MovaMapManager for maps")
+            else:
+                try:
+                    self._map_manager = DreameMapMowerMapManager(self._protocol)
+                except Exception as ex:
+                    _LOGGER.error("Failed to initialize map manager: %s", ex, exc_info=True)
+                    self._map_manager = None
+
+            if self._map_manager:
+                self.listen(self._map_list_changed, DreameMowerProperty.MAP_LIST)
+                self.listen(self._recovery_map_list_changed, DreameMowerProperty.RECOVERY_MAP_LIST)
+                self.listen(self._battery_level_changed, DreameMowerProperty.BATTERY_LEVEL)
+                self.listen(self._map_property_changed, DreameMowerProperty.CUSTOMIZED_CLEANING)
+                self.listen(self._map_property_changed, DreameMowerProperty.STATE)
+                self.listen(
+                    self._map_backup_status_changed,
+                    DreameMowerProperty.MAP_BACKUP_STATUS,
+                )
+                self._map_manager.listen(self._map_changed, self._property_changed)
+                self._map_manager.listen_error(self._update_failed)
 
     def _connected_callback(self):
         if not self._ready:
@@ -399,7 +438,7 @@ class DreameMowerDevice:
                     ):
                         _LOGGER.info(
                             "Property %s Value Discarded: %s <- %s",
-                            DreameMowerProperty(did).name,
+                            prop_enum.name,
                             self._dirty_data[did].value,
                             value,
                         )
@@ -431,26 +470,26 @@ class DreameMowerDevice:
                         if current_value is not None:
                             _LOGGER.debug(
                                 "Property %s Changed: %s -> %s",
-                                DreameMowerProperty(did).name,
+                                prop_enum.name,
                                 current_value,
                                 value,
                             )
                         else:
                             _LOGGER.debug(
                                 "Property %s Added: %s",
-                                DreameMowerProperty(did).name,
+                                prop_enum.name,
                                 value,
                             )
                     self.data[did] = value
                     if did in self._property_update_callback:
-                        _LOGGER.debug("Property %s Callbacks: %s", DreameMowerProperty(did).name, self._property_update_callback[did])
+                        _LOGGER.debug("Property %s Callbacks: %s", prop_enum.name, self._property_update_callback[did])
                         for callback in self._property_update_callback[did]:
                             if not self._ready and custom_property:
                                 callback(current_value)
                             else:
                                 callbacks.append([callback, current_value])
             else:
-                _LOGGER.debug("Property %s Not Available", DreameMowerProperty(did).name)
+                _LOGGER.debug("Property %s Not Available", prop_enum.name)
 
         if not self._ready:
             self.capability.refresh(
@@ -498,13 +537,20 @@ class DreameMowerDevice:
             properties = self._default_properties
 
         property_list = []
+        skipped = []
         for prop in properties:
             if prop in self.property_mapping:
                 mapping = self.property_mapping[prop]
                 # Do not include properties that are not exists on the device
-                if "aiid" not in mapping and (not self._ready or prop.value in self.data):
+                # FORK: Also include all properties when data is empty (first connection)
+                if "aiid" not in mapping and (not self._ready or not self.data or prop.value in self.data):
                     property_list.append({"did": str(prop.value), **mapping})
+                else:
+                    skipped.append(prop.name)
 
+        if skipped:
+            _LOGGER.debug("Skipped properties (not in data yet): %s", skipped)
+        _LOGGER.debug("Requesting %d properties (ready=%s, data_size=%d)", len(property_list), self._ready, len(self.data))
         results = self._protocol.get_properties(property_list)
         return self._handle_properties(results)
 
@@ -548,21 +594,25 @@ class DreameMowerDevice:
 
     def _map_list_changed(self, previous_map_list: Any = None) -> None:
         """Update map list object name on map manager map list property when changed"""
+        _LOGGER.debug("FORK: _map_list_changed called, _map_manager=%s", self._map_manager is not None)
         if self._map_manager:
             map_list = self.get_property(DreameMowerProperty.MAP_LIST)
+            _LOGGER.debug("FORK: MAP_LIST raw value: %s", str(map_list)[:200] if map_list else "None")
             if map_list and map_list != "":
                 try:
                     map_list = json.loads(map_list)
+                    _LOGGER.debug("FORK: MAP_LIST parsed: %s", str(map_list)[:200])
                     object_name = map_list.get("object_name")
                     if object_name is None:
                         object_name = map_list.get("obj_name")
                     if object_name and object_name != "":
-                        _LOGGER.info("Property MAP_LIST Changed: %s", object_name)
+                        _LOGGER.info("FORK: MAP_LIST object_name found: %s", object_name)
                         self._map_manager.set_map_list_object_name(object_name, map_list.get("md5"))
                     else:
+                        _LOGGER.warning("FORK: MAP_LIST has no object_name, keys: %s", list(map_list.keys()) if isinstance(map_list, dict) else type(map_list))
                         self._last_map_list_request = 0
-                except:
-                    pass
+                except Exception as ex:
+                    _LOGGER.error("FORK: MAP_LIST parse error: %s, raw: %s", ex, str(map_list)[:200])
 
     def _recovery_map_list_changed(self, previous_recovery_map_list: Any = None) -> None:
         """Update recovery list object name on map manager recovery list property when changed"""
@@ -1231,7 +1281,10 @@ class DreameMowerDevice:
             self._last_update_failed = None
 
             if self.device_connected and self._protocol.cloud is not None and (not self._ready or not self.available):
-                if self._map_manager:
+                if self._is_mova and self._mova_map_manager:
+                    # Mova: fetch map via getDeviceData
+                    self._fetch_mova_map()
+                elif self._map_manager:
                     model = self.info.model.split(".")
                     if len(model) == 3:
                         for k, v in json.loads(
@@ -1260,7 +1313,7 @@ class DreameMowerDevice:
 
                 if self.cloud_connected:
                     self._cleaning_history_update = -1
-                    if (self.capability.ai_detection and not self.status.ai_policy_accepted) or True:
+                    if not self._is_mova and ((self.capability.ai_detection and not self.status.ai_policy_accepted) or True):
                         try:
                             prop = "prop.s_ai_config"
                             response = self._protocol.cloud.get_batch_device_datas([prop])
@@ -1872,6 +1925,12 @@ class DreameMowerDevice:
         """Trigger a map update.
         This function is used for requesting map data when a image request has been made to renderer
         """
+        if self._is_mova:
+            # Mova: refresh via getDeviceData if stale (>60s)
+            now = time.time()
+            if now - self._last_mova_map_update > 60:
+                self._fetch_mova_map()
+            return
 
         self._last_change = time.time()
         if self._map_manager:
@@ -1881,12 +1940,85 @@ class DreameMowerDevice:
                 self._map_manager.set_update_interval(self._map_update_interval)
                 self._map_manager.schedule_update(0.01)
 
+    def _fetch_mova_map(self) -> None:
+        """Fetch and update Mova map data from cloud."""
+        if not self._mova_map_manager:
+            return
+        try:
+            data = self._protocol.get_device_user_data()
+            if data:
+                changed = self._mova_map_manager.update(data)
+                self._last_mova_map_update = time.time()
+                if changed:
+                    _LOGGER.info("Mova map updated (md5=%s)", self._mova_map_manager.md5sum)
+                    self._last_change = time.time()
+                    self._property_changed()
+            else:
+                _LOGGER.warning("Mova: get_device_user_data returned no data")
+        except Exception as ex:
+            _LOGGER.error("Mova map fetch failed: %s", ex)
+
+    def _update_mova_robot_position(self) -> None:
+        """Fetch SIID 1.4 telemetry and update robot position on map.
+
+        Telemetry: 33-byte frame 0xCE [payload] 0xCE.
+        Position: signed LE int16 at bytes 1-2 (X) and 3-4 (Y), in mm.
+        Only applied if within map boundary (telemetry uses same coord system as map).
+        """
+        if not self._mova_map_manager or not self._mova_map_manager.available:
+            return
+        try:
+            result = self._protocol.cloud.get_properties("1.4")
+            if not result:
+                return
+            for p in result:
+                if p.get("key") == "1.4" and "value" in p:
+                    raw = p["value"]
+                    if isinstance(raw, str) and raw.startswith("["):
+                        byte_list = json.loads(raw)
+                    elif isinstance(raw, list):
+                        byte_list = raw
+                    else:
+                        continue
+                    if len(byte_list) >= 5 and byte_list[0] == 0xCE:
+                        b = bytes(byte_list)
+                        x = struct.unpack_from('<h', b, 1)[0]
+                        y = struct.unpack_from('<h', b, 3)[0]
+                        # Only use if within map boundary
+                        active_map = self._mova_map_manager.active_map
+                        if active_map:
+                            bd = active_map.get("boundary", {})
+                            if bd.get("x1", 0) <= x <= bd.get("x2", 0) and bd.get("y1", 0) <= y <= bd.get("y2", 0):
+                                self._mova_map_manager.set_robot_position(x, y)
+        except Exception:
+            pass
+
+    @property
+    def mova_map_image(self) -> bytes | None:
+        """Get the current Mova map PNG image."""
+        if self._mova_map_manager and self._mova_map_manager.available:
+            return self._mova_map_manager.image
+        return None
+
+    @property
+    def mova_map_available(self) -> bool:
+        """Whether Mova map data is available."""
+        return bool(self._mova_map_manager and self._mova_map_manager.available)
+
     def update(self, force_request_properties=False) -> None:
         """Get properties from the device."""
         _LOGGER.debug("Device update: %s", self._update_interval)
 
         if self._update_running:
             return
+
+        # Force property request on first update — dreame_cloud devices
+        # rely on MQTT push, but nothing gets pushed until something changes.
+        # Without this, all properties stay None after startup.
+        if not self._ready:
+            force_request_properties = True
+            _LOGGER.info("First update: cloud=%s, device=%s, mova=%s",
+                         self.cloud_connected, self.device_connected, self._is_mova)
 
         if not self.cloud_connected:
             self.connect_cloud()
@@ -1970,7 +2102,16 @@ class DreameMowerDevice:
                     ]
                 )
 
-        if self._map_manager and not self.status.running and now - self._last_map_list_request > 60:
+        # Mova: refresh map + position periodically
+        if self._is_mova and self._mova_map_manager and self._ready:
+            mova_interval = 60 if self.status.active else self._mova_map_refresh_interval
+            if now - self._last_mova_map_update > mova_interval:
+                self._fetch_mova_map()
+            self._update_mova_robot_position()
+
+        # Always request MAP_LIST for cloud devices (every 60s)
+        # Original code skipped this while running and never actively fetched for dreame_cloud
+        if self._map_manager and now - self._last_map_list_request > 60:
             properties.extend([DreameMowerProperty.MAP_LIST, DreameMowerProperty.RECOVERY_MAP_LIST])
             self._last_map_list_request = time.time()
 
@@ -1978,7 +2119,10 @@ class DreameMowerDevice:
             if self._protocol.dreame_cloud and (not self.device_connected or not self.cloud_connected):
                 force_request_properties = True
 
-            if not self._protocol.dreame_cloud or force_request_properties:
+            # FORK: For dreame_cloud, also actively request when MAP_LIST is in properties
+            # (original code relied purely on MQTT push which never delivers MAP_LIST)
+            has_map_request = DreameMowerProperty.MAP_LIST in properties
+            if not self._protocol.dreame_cloud or force_request_properties or has_map_request:
                 self._request_properties(properties)
             elif self.status.map_backup_status:
                 self._request_properties([DreameMowerProperty.MAP_BACKUP_STATUS])

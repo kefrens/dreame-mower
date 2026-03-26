@@ -13,7 +13,11 @@ import numpy as np
 import hashlib
 import textwrap
 from datetime import datetime
-from py_mini_racer import MiniRacer
+# FORK: Fix FOUND-02 - mini-racer import is optional (may not have V8 binaries in HA Docker)
+try:
+    from mini_racer import MiniRacer
+except ImportError:
+    MiniRacer = None
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives import padding
@@ -197,8 +201,12 @@ class DreameMapMowerMapManager:
         self._capability: DreameMowerDeviceCapability = None
 
     def _request_map_from_cloud(self) -> bool:
-        if self._protocol.cloud.dreame_cloud:
-            return True
+        # FORK: Don't skip cloud map request for dreame_cloud devices.
+        # The original code returned True immediately for dreame_cloud,
+        # expecting MAP_DATA via MQTT push. But Mova 600 Plus doesn't
+        # push MAP_DATA over MQTT — we need to actively fetch it.
+        # if self._protocol.cloud.dreame_cloud:
+        #     return True
 
         if self._current_timestamp_ms is not None:
             start_time = self._current_timestamp_ms
@@ -218,9 +226,15 @@ class DreameMapMowerMapManager:
         if self._latest_object_name_time is None or self._latest_object_name_time < request_start_time:
             self._latest_object_name_time = request_start_time
 
+        _LOGGER.warning("FORK MAP: requesting MAP_DATA from cloud (start_time=%s)", self._latest_map_data_time)
         map_data_result = self._protocol.cloud.get_device_property(
             DIID(DreameMowerProperty.MAP_DATA), 20, self._latest_map_data_time
         )
+        try:
+            import json as _json
+            with open("/config/dreame_mower_map_result.json", "w") as f:
+                _json.dump({"map_data_result_type": type(map_data_result).__name__, "map_data_len": len(map_data_result) if map_data_result else 0, "map_data_sample": str(map_data_result)[:500] if map_data_result else None, "latest_map_data_time": self._latest_map_data_time}, f, indent=2, default=str)
+        except: pass
 
         if not self._protocol.cloud.connected:
             if self._connected:
@@ -305,7 +319,7 @@ class DreameMapMowerMapManager:
             parameters[MAP_PARAMETER_TIME] = start_time
 
         result = self._request_map(parameters)
-        if result and result[MAP_PARAMETER_CODE] == 0:
+        if result and isinstance(result, dict) and result.get(MAP_PARAMETER_CODE) == 0:  # FORK: Fix #39 - cloud may return list instead of dict
             out = result[MAP_PARAMETER_OUT]
             _LOGGER.debug("Response from device %s", out)
             has_map = False
@@ -381,7 +395,7 @@ class DreameMapMowerMapManager:
                 MAP_REQUEST_PARAMETER_FRAME_TYPE: MapFrameType.P.name,
             }
         )
-        return bool(result and result[MAP_PARAMETER_CODE] == 0)
+        return bool(result and isinstance(result, dict) and result.get(MAP_PARAMETER_CODE) == 0)  # FORK: Fix #39
 
     def _request_next_p_map(self, map_id: int, frame_id: int) -> bool:
         key = f"{map_id}:{frame_id}"
@@ -398,7 +412,7 @@ class DreameMapMowerMapManager:
                 MAP_REQUEST_PARAMETER_FRAME_TYPE: MapFrameType.P.name,
             }
         )
-        if result and result[MAP_PARAMETER_CODE] == 0:
+        if result and isinstance(result, dict) and result.get(MAP_PARAMETER_CODE) == 0:  # FORK: Fix #39 - cloud may return list instead of dict
             del self._request_queue[key]
 
             object_name = None
@@ -430,7 +444,7 @@ class DreameMapMowerMapManager:
 
     def _request_t_map(self) -> None:
         result = self._request_map({MAP_REQUEST_PARAMETER_FRAME_TYPE: "T"})
-        if result and result[MAP_PARAMETER_CODE] == 0:
+        if result and isinstance(result, dict) and result.get(MAP_PARAMETER_CODE) == 0:  # FORK: Fix #39 - cloud may return list instead of dict
             self.request_map_list()
 
     def _request_w_map(self) -> None:
@@ -1348,7 +1362,7 @@ class DreameMapMowerMapManager:
             return self._request_i_map()
         else:
             result = self._request_map()
-            if result and result[MAP_PARAMETER_CODE] == 0 and not self._protocol.dreame_cloud:
+            if result and isinstance(result, dict) and result.get(MAP_PARAMETER_CODE) == 0 and not self._protocol.dreame_cloud:  # FORK: Fix #39 - cloud may return list instead of dict
                 self._request_map_from_cloud()
 
     def request_next_map(self) -> None:
@@ -9148,7 +9162,7 @@ class DreameMowerMapOptimizer:
         try:
             now = time.time()
 
-            if js_optimizer:
+            if js_optimizer and MiniRacer is not None:
                 if self._js_optimizer == None:
                     self._js_optimizer = MiniRacer()
                     self._js_optimizer.eval(base64.b64decode(MAP_OPTIMIZER_JS))
