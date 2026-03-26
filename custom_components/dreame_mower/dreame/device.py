@@ -200,6 +200,7 @@ class DreameMowerDevice:
         self._dirty_data: dict[DreameMowerProperty, DirtyData] = {}
         self._dirty_auto_switch_data: dict[DreameMowerAutoSwitchProperty, DirtyData] = {}
         self._dirty_ai_data: dict[DreameMowerStrAIProperty | DreameMowerAIProperty, Any] = None
+        self._siid_piid_to_did = None  # Reverse mapping cache for siid/piid -> property enum
         self._discard_timeout = 5
         self._restore_timeout = 15
 
@@ -390,47 +391,47 @@ class DreameMowerDevice:
 
                 self._handle_properties(params)
 
+    def _build_siid_piid_map(self):
+        """Build reverse mapping from (siid, piid) to DreameMowerProperty enum value."""
+        if self._siid_piid_to_did is None:
+            self._siid_piid_to_did = {}
+            for prop, mapping in self.property_mapping.items():
+                if "aiid" not in mapping:
+                    key = (mapping["siid"], mapping["piid"])
+                    if key in self._siid_piid_to_did:
+                        _LOGGER.warning(
+                            "siid/piid collision: (%s, %s) maps to both %s and %s",
+                            mapping["siid"], mapping["piid"],
+                            DreameMowerProperty(self._siid_piid_to_did[key]).name,
+                            prop.name,
+                        )
+                    self._siid_piid_to_did[key] = prop.value
+        return self._siid_piid_to_did
+
     def _handle_properties(self, properties) -> bool:
         changed = False
         callbacks = []
         if not properties:
             _LOGGER.debug("FORK: _handle_properties called with empty/None properties")
             return False
+        siid_piid_map = self._build_siid_piid_map()
         for prop in properties:
             if not isinstance(prop, dict):
                 continue
-
-            # FORK: Cloud API returns did as device_id (e.g. -113852546) instead of
-            # property enum value. Resolve property by matching siid/piid from response
-            # against property_mapping.
-            did = prop.get("did")
-            if did is not None:
-                did = int(did)
-
-            prop_enum = None
-            # First try direct DID lookup (works for local/MQTT responses)
-            if did is not None:
-                try:
-                    prop_enum = DreameMowerProperty(did)
-                except ValueError:
-                    pass
-
-            # If DID didn't resolve, match by siid+piid (cloud API responses)
-            if prop_enum is None and "siid" in prop and "piid" in prop:
-                siid = prop["siid"]
-                piid = prop["piid"]
-                for p, m in self.property_mapping.items():
-                    if "aiid" not in m and m.get("siid") == siid and m.get("piid") == piid:
-                        prop_enum = p
-                        did = p.value
-                        prop["did"] = str(did)
-                        break
-
-            if prop_enum is None:
-                if prop.get("code") == 0 and "value" in prop:
-                    _LOGGER.debug("Unknown property siid=%s piid=%s did=%s value=%s, skipping",
-                        prop.get("siid"), prop.get("piid"), prop.get("did"), prop["value"])
-                continue
+            did = int(prop["did"])
+            # If did is not a valid DreameMowerProperty, try to resolve via siid/piid
+            # (Mova Cloud returns the device ID in did instead of the property enum value)
+            try:
+                DreameMowerProperty(did)
+            except ValueError:
+                siid = prop.get("siid")
+                piid = prop.get("piid")
+                if siid is not None and piid is not None and (siid, piid) in siid_piid_map:
+                    did = siid_piid_map[(siid, piid)]
+                    _LOGGER.debug("Resolved property via siid/piid (%s.%s) -> %s", siid, piid, DreameMowerProperty(did).name)
+                else:
+                    _LOGGER.debug("Skipping unknown property ID: %s (siid=%s, piid=%s)", did, prop.get("siid"), prop.get("piid"))
+                    continue
             if prop["code"] == 0 and "value" in prop:
                 value = prop["value"]
                 if did in self._dirty_data:
